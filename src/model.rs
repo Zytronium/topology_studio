@@ -91,11 +91,33 @@ impl Link {
     }
 }
 
+/// A free-form text label on the canvas
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CanvasLabel {
+    pub id: Uuid,
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+impl CanvasLabel {
+    pub fn new(text: impl Into<String>, x: f64, y: f64) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            text: text.into(),
+            x,
+            y,
+        }
+    }
+}
+
 /// A complete topology project
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TopologyProject {
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
+    #[serde(default)]
+    pub labels: Vec<CanvasLabel>,
 }
 
 impl TopologyProject {
@@ -126,6 +148,22 @@ impl TopologyProject {
 
     pub fn remove_link(&mut self, id: Uuid) {
         self.links.retain(|l| l.id != id);
+    }
+
+    pub fn add_label(&mut self, label: CanvasLabel) {
+        self.labels.push(label);
+    }
+
+    pub fn remove_label(&mut self, id: Uuid) {
+        self.labels.retain(|label| label.id != id);
+    }
+
+    pub fn get_label(&self, id: Uuid) -> Option<&CanvasLabel> {
+        self.labels.iter().find(|label| label.id == id)
+    }
+
+    pub fn get_label_mut(&mut self, id: Uuid) -> Option<&mut CanvasLabel> {
+        self.labels.iter_mut().find(|label| label.id == id)
     }
 
 }
@@ -228,6 +266,25 @@ mod tests {
         assert_eq!(restored.nodes[0].x, 100.0);
         assert_eq!(restored.nodes[0].y, 200.0);
         assert_eq!(restored.links[0].style, LinkStyle::Dashed);
+    }
+
+    #[test]
+    fn test_label_json_roundtrip_and_legacy_project() {
+        let mut project = TopologyProject::new();
+        let label = CanvasLabel::new("Core network", 120.0, 80.0);
+        let label_id = label.id;
+        project.add_label(label);
+
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: TopologyProject = serde_json::from_str(&json).unwrap();
+        let restored_label = restored.get_label(label_id).unwrap();
+        assert_eq!(restored_label.text, "Core network");
+        assert_eq!(restored_label.x, 120.0);
+        assert_eq!(restored_label.y, 80.0);
+
+        let legacy: TopologyProject =
+            serde_json::from_str(r#"{"nodes":[],"links":[]}"#).unwrap();
+        assert!(legacy.labels.is_empty());
     }
 
     #[test]

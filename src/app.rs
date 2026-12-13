@@ -2,7 +2,7 @@ use egui::*;
 use crate::canvas::{canvas_ui, CanvasTransform, CanvasInteraction};
 use crate::model::TopologyProject;
 use crate::theme::{ThemeMode, AppTheme, AppSettings, save_settings, load_settings_public};
-use crate::palette::{PaletteState, palette_ui, links_ui};
+use crate::palette::{PaletteState, PaletteDragItem, palette_ui, links_ui};
 use crate::icons;
 use crate::commands::UndoRedoStack;
 use crate::clipboard::Clipboard;
@@ -29,7 +29,7 @@ pub struct TopologyApp {
     pub current_file: Option<String>,
     /// Whether the project has unsaved changes since last save/open
     pub unsaved_changes: bool,
-    /// Snapshot of project state before a node drag started (for undo batching)
+    /// Snapshot of project state before a canvas-item drag started (for undo batching)
     pub drag_start_project: Option<TopologyProject>,
     /// Whether the cursor was over the canvas last frame (for paste positioning)
     pub cursor_on_canvas: bool,
@@ -511,12 +511,16 @@ impl eframe::App for TopologyApp {
                         }
                     }
                     let delete_enabled = !self.canvas_interaction.selected_nodes.is_empty()
-                        || self.canvas_interaction.selected_link.is_some();
+                        || self.canvas_interaction.selected_link.is_some()
+                        || self.canvas_interaction.selected_label.is_some();
                     if ui.add_enabled(delete_enabled, egui::Button::new("Delete")).clicked() {
                         let before = self.project.clone();
                         if let Some(link_id) = self.canvas_interaction.selected_link {
                             self.project.remove_link(link_id);
                             self.canvas_interaction.selected_link = None;
+                        } else if let Some(label_id) = self.canvas_interaction.selected_label {
+                            self.project.remove_label(label_id);
+                            self.canvas_interaction.selected_label = None;
                         } else {
                             let ids_to_remove: Vec<uuid::Uuid> = self.canvas_interaction.selected_nodes.iter().copied().collect();
                             for node_id in &ids_to_remove {
@@ -526,6 +530,7 @@ impl eframe::App for TopologyApp {
                             self.canvas_interaction.editing_node = None;
                         }
                         self.undo_redo.execute(crate::commands::Command::new(before, self.project.clone()));
+                        self.unsaved_changes = true;
                     }
                 });
                 ui.menu_button("View", |ui| {
@@ -553,7 +558,11 @@ impl eframe::App for TopologyApp {
                         palette_ui(ui, &mut self.palette_state);
                         ui.separator();
                         ui.add_space(4.0);
-                        links_ui(ui, &mut self.palette_state.selected_link_style);
+                        links_ui(
+                            ui,
+                            &mut self.palette_state.selected_link_style,
+                            &mut self.palette_state.text_tool_selected,
+                        );
                     });
             });
 
@@ -568,7 +577,7 @@ impl eframe::App for TopologyApp {
             self.cursor_on_canvas = ui.rect_contains_pointer(ui.max_rect());
 
             // Track whether we were dragging before this frame
-            let was_dragging = self.canvas_interaction.dragging_node.is_some();
+            let was_dragging = self.canvas_interaction.dragging_item.is_some();
             
             // Snapshot before canvas interaction for undo tracking
             let before_project = self.project.clone();
@@ -579,27 +588,32 @@ impl eframe::App for TopologyApp {
                 &mut self.transform,
                 &mut self.canvas_interaction,
                 place_type,
-                self.palette_state.drag_type(),
+                self.palette_state.drag_item(),
                 self.palette_drag_ended,
+                self.palette_state.text_tool_selected,
                 link_mode,
                 link_style,
                 self.settings.snap_to_grid,
             );
 
             // If dragging just started, save the pre-drag state
-            if !was_dragging && self.canvas_interaction.dragging_node.is_some() {
+            if !was_dragging && self.canvas_interaction.dragging_item.is_some()
+            {
                 self.drag_start_project = Some(before_project.clone());
             }
 
             // Record undo/redo for discrete canvas actions
             if result.node_added || result.node_deleted || result.node_renamed
+                || result.label_added || result.label_deleted || result.label_edited
                 || result.link_added || result.link_deleted {
                 self.undo_redo.execute(crate::commands::Command::new(before_project.clone(), self.project.clone()));
                 self.unsaved_changes = true;
             }
-            // For node moves, record undo only when dragging stops (not every frame)
-            // Use node_moved_in_drag which persists across the drag session
-            if was_dragging && self.canvas_interaction.dragging_node.is_none() && result.node_moved_in_drag {
+            // Record one undo entry after a canvas-item drag finishes
+            if was_dragging
+                && self.canvas_interaction.dragging_item.is_none()
+                && result.item_moved_in_drag
+            {
                 if let Some(drag_start) = self.drag_start_project.take() {
                     self.undo_redo.execute(crate::commands::Command::new(drag_start, self.project.clone()));
                     self.unsaved_changes = true;
@@ -624,6 +638,9 @@ impl eframe::App for TopologyApp {
             if result.node_added {
                 self.palette_state.selected_type = None;
             }
+            if result.label_added {
+                self.palette_state.text_tool_selected = false;
+            }
 
             // Clear link mode after adding or deleting a link (single-link mode)
             if result.link_added || result.link_deleted {
@@ -638,21 +655,35 @@ impl eframe::App for TopologyApp {
 
             // Clear drag state after processing
             if self.palette_drag_ended {
-                self.palette_state.dragging_type = None;
+                self.palette_state.dragging_item = None;
             }
         });
 
         // === PALETTE DRAG PREVIEW OVERLAY ===
         // Draw the drag preview icon on top of all panels (including the palette)
-        if let Some(drag_node_type) = self.palette_state.drag_type() {
+        if self.palette_state.is_dragging() {
             if let Some(pointer_pos) = ctx.input(|i| i.pointer.hover_pos()) {
                 let layer_id = LayerId::new(egui::Order::Foreground, Id::new("palette_drag_preview"));
                 let painter = ctx.layer_painter(layer_id);
                 let preview_size = icons::ICON_SIZE;
                 painter.circle_filled(pointer_pos, preview_size / 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 80));
                 painter.circle_stroke(pointer_pos, preview_size / 2.0, Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(100, 150, 255, 180)));
-                let visuals = ctx.style().visuals.clone();
-                icons::draw_node_icon_preview(&painter, drag_node_type, pointer_pos, preview_size, &visuals);
+                match self.palette_state.drag_item() {
+                    Some(PaletteDragItem::Device(node_type)) => {
+                        let visuals = ctx.style().visuals.clone();
+                        icons::draw_node_icon_preview(&painter, node_type, pointer_pos, preview_size, &visuals);
+                    }
+                    Some(PaletteDragItem::Text) => {
+                        painter.text(
+                            pointer_pos,
+                            Align2::CENTER_CENTER,
+                            "T",
+                            FontId::proportional(20.0),
+                            Color32::from_rgba_unmultiplied(100, 150, 255, 220),
+                        );
+                    }
+                    None => {}
+                }
             }
         }
 

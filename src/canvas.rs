@@ -1,7 +1,8 @@
 use egui::*;
 use std::collections::HashSet;
 use uuid::Uuid;
-use crate::model::{Node, NodeType, TopologyProject, Link, LinkStyle};
+use crate::model::{Node, NodeType, TopologyProject, Link, LinkStyle, CanvasLabel};
+use crate::palette::PaletteDragItem;
 use crate::icons;
 
 /// Pan and zoom state for the canvas
@@ -52,19 +53,29 @@ impl CanvasTransform {
     }
 }
 
+/// A draggable item on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasItem {
+    Node(Uuid),
+    Label(Uuid),
+}
+
 /// Interaction state for the canvas
 pub struct CanvasInteraction {
     pub selected_nodes: HashSet<Uuid>,
     pub selected_link: Option<Uuid>,
-    /// The node being dragged (the one the user clicked on). All selected nodes move together.
-    pub dragging_node: Option<Uuid>,
-    /// Original world positions of all selected nodes at drag start (for multi-drag)
-    pub drag_offsets: Vec<(Uuid, Pos2)>,
+    pub selected_label: Option<Uuid>,
+    /// The canvas item being dragged; all selected nodes move together when dragging a node.
+    pub dragging_item: Option<CanvasItem>,
+    /// Original world positions of the items being dragged
+    pub drag_offsets: Vec<(CanvasItem, Pos2)>,
     pub is_panning: bool,
     pub pan_start: Pos2,
     pub pan_offset_start: Pos2,
     /// Node being edited via double-click; stores (node_id, current_text)
     pub editing_node: Option<(Uuid, String)>,
+    /// Label being edited inline; stores (label_id, current_text)
+    pub editing_label: Option<(Uuid, String)>,
     /// Source node for link creation (first click in link mode)
     pub link_source: Option<Uuid>,
     /// Node ID for context menu (right-click target)
@@ -80,12 +91,14 @@ impl Default for CanvasInteraction {
         Self {
             selected_nodes: HashSet::new(),
             selected_link: None,
-            dragging_node: None,
+            selected_label: None,
+            dragging_item: None,
             drag_offsets: Vec::new(),
             is_panning: false,
             pan_start: Pos2::ZERO,
             pan_offset_start: Pos2::ZERO,
             editing_node: None,
+            editing_label: None,
             link_source: None,
             context_menu_node: None,
             context_menu_pos: Pos2::ZERO,
@@ -98,10 +111,90 @@ impl CanvasInteraction {
     /// Set a single selected node, clearing others
     pub fn set_selected_node(&mut self, id: Option<Uuid>) {
         self.selected_nodes.clear();
+        self.selected_label = None;
         if let Some(node_id) = id {
             self.selected_nodes.insert(node_id);
         }
     }
+
+    pub fn set_selected_label(&mut self, id: Option<Uuid>) {
+        self.selected_nodes.clear();
+        self.selected_link = None;
+        self.selected_label = id;
+    }
+
+    fn start_drag(&mut self, item: CanvasItem, project: &TopologyProject) {
+        self.dragging_item = Some(item);
+        let items: Vec<CanvasItem> = match item {
+            CanvasItem::Node(_) => self.selected_nodes.iter().copied().map(CanvasItem::Node).collect(),
+            CanvasItem::Label(id) => vec![CanvasItem::Label(id)],
+        };
+        self.drag_offsets = items
+            .into_iter()
+            .filter_map(|item| item.position(project).map(|position| (item, position)))
+            .collect();
+    }
+}
+
+impl CanvasItem {
+    fn position(self, project: &TopologyProject) -> Option<Pos2> {
+        match self {
+            CanvasItem::Node(id) => project.get_node(id).map(|node| pos2(node.x as f32, node.y as f32)),
+            CanvasItem::Label(id) => project.get_label(id).map(|label| pos2(label.x as f32, label.y as f32)),
+        }
+    }
+
+    fn set_position(self, project: &mut TopologyProject, position: Pos2) -> bool {
+        match self {
+            CanvasItem::Node(id) => {
+                if let Some(node) = project.get_node_mut(id) {
+                    node.x = position.x as f64;
+                    node.y = position.y as f64;
+                    true
+                } else {
+                    false
+                }
+            }
+            CanvasItem::Label(id) => {
+                if let Some(label) = project.get_label_mut(id) {
+                    label.x = position.x as f64;
+                    label.y = position.y as f64;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn move_dragged_items(
+    project: &mut TopologyProject,
+    dragging_item: CanvasItem,
+    drag_offsets: &[(CanvasItem, Pos2)],
+    pointer_world_pos: Pos2,
+    snap_to_grid: bool,
+) -> bool {
+    let Some(original_dragged_pos) = drag_offsets
+        .iter()
+        .find(|(item, _)| *item == dragging_item)
+        .map(|(_, position)| *position)
+    else {
+        return false;
+    };
+    let delta = pointer_world_pos - original_dragged_pos;
+
+    let mut moved = false;
+    for (item, original_pos) in drag_offsets {
+        let new_pos = *original_pos + delta;
+        let (x, y) = if snap_to_grid {
+            snap_to_grid_pos(new_pos.x as f64, new_pos.y as f64)
+        } else {
+            (new_pos.x as f64, new_pos.y as f64)
+        };
+        moved |= item.set_position(project, pos2(x as f32, y as f32));
+    }
+    moved
 }
 
 impl CanvasInteraction {
@@ -122,6 +215,17 @@ impl CanvasInteraction {
         }
         
         closest.map(|(id, _)| id)
+    }
+
+    fn hit_test_label(project: &TopologyProject, world_pos: Pos2) -> Option<Uuid> {
+        project.labels.iter().rev().find_map(|label| {
+            let width = (label.text.chars().count() as f32 * 8.5).max(20.0);
+            let bounds = Rect::from_center_size(
+                pos2(label.x as f32, label.y as f32),
+                vec2(width, 20.0),
+            );
+            bounds.contains(world_pos).then_some(label.id)
+        })
     }
 
     /// Find the link closest to the given screen position, returning the link ID if within hit range
@@ -160,10 +264,12 @@ impl CanvasInteraction {
 pub struct CanvasResult {
     pub node_added: bool,
     pub node_deleted: bool,
-    pub node_moved: bool,
-    /// True if a node was moved during the current drag session (persists after drag ends)
-    pub node_moved_in_drag: bool,
+    /// True if a canvas item was moved during the current drag session
+    pub item_moved_in_drag: bool,
     pub node_renamed: bool,
+    pub label_added: bool,
+    pub label_deleted: bool,
+    pub label_edited: bool,
     pub link_added: bool,
     pub link_deleted: bool,
     /// Link style requested from context menu (activates link mode in app.rs)
@@ -186,8 +292,9 @@ pub fn canvas_ui(
     transform: &mut CanvasTransform,
     interaction: &mut CanvasInteraction,
     palette_selected_type: Option<NodeType>,
-    palette_drag_type: Option<NodeType>,
+    palette_drag_item: Option<PaletteDragItem>,
     palette_drag_ended: bool,
+    text_tool_selected: bool,
     link_mode: bool,
     link_style: Option<LinkStyle>,
     snap_to_grid: bool,
@@ -195,9 +302,11 @@ pub fn canvas_ui(
     let mut result = CanvasResult {
         node_added: false,
         node_deleted: false,
-        node_moved: false,
-        node_moved_in_drag: false,
+        item_moved_in_drag: false,
         node_renamed: false,
+        label_added: false,
+        label_deleted: false,
+        label_edited: false,
         link_added: false,
         link_deleted: false,
         context_link_style: None,
@@ -246,6 +355,30 @@ pub fn canvas_ui(
             let label_pos = center + vec2(-galley.size().x / 2.0, icon_size / 2.0 + 4.0 * transform.zoom);
             painter.galley(label_pos, galley, Color32::TRANSPARENT);
         }
+    }
+
+    // === TEXT LABEL RENDERING ===
+    for label in &project.labels {
+        let center = transform.world_to_screen(pos2(label.x as f32, label.y as f32));
+        let editing = interaction.editing_label.as_ref().map(|(id, _)| *id) == Some(label.id);
+        if editing {
+            continue;
+        }
+        let galley = painter.layout_no_wrap(
+            label.text.clone(),
+            FontId::proportional(14.0 * transform.zoom),
+            visuals.text_color(),
+        );
+        let label_rect = Rect::from_center_size(center, galley.size() + vec2(8.0, 6.0) * transform.zoom);
+        if interaction.selected_label == Some(label.id) {
+            painter.rect_stroke(
+                label_rect,
+                2.0,
+                Stroke::new(1.5_f32, visuals.selection.stroke.color),
+                StrokeKind::Outside,
+            );
+        }
+        painter.galley(center - galley.size() / 2.0, galley, Color32::TRANSPARENT);
     }
 
     // === INLINE LABEL EDITOR ===
@@ -318,13 +451,77 @@ pub fn canvas_ui(
         }
     }
 
+    // === INLINE TEXT LABEL EDITOR ===
+    let editing_label_info = interaction.editing_label.clone();
+    let mut label_editor_rect: Option<Rect> = None;
+    if let Some((edit_id, edit_text)) = editing_label_info {
+        if let Some(label) = project.get_label(edit_id) {
+            let center = transform.world_to_screen(pos2(label.x as f32, label.y as f32));
+            let editor_size = vec2(180.0, 24.0);
+            let editor_rect = Rect::from_center_size(center, editor_size);
+            let window_id = egui::Id::new(edit_id).with("text_label_edit");
+            let ctx = ui.ctx().clone();
+            let mut close_editor = false;
+            let mut saved_text = None;
+            let mut edited_text = edit_text;
+
+            let area_response = egui::Area::new(window_id)
+                .order(egui::Order::Foreground)
+                .constrain(false)
+                .fixed_pos(editor_rect.min)
+                .show(&ctx, |ui| {
+                    let frame = egui::Frame::NONE
+                        .fill(visuals.extreme_bg_color)
+                        .stroke(Stroke::new(1.5_f32, visuals.selection.stroke.color))
+                        .corner_radius(3.0);
+                    frame.show(ui, |ui| {
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut edited_text)
+                                .desired_width(160.0)
+                                .horizontal_align(Align::Center)
+                                .hint_text("Text label"),
+                        );
+                        response.request_focus();
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            close_editor = true;
+                            saved_text = Some(edited_text.clone());
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close_editor = true;
+                        }
+                    });
+                });
+
+            label_editor_rect = Some(area_response.response.rect);
+            interaction.editing_label = Some((edit_id, edited_text));
+
+            if close_editor {
+                interaction.editing_label = None;
+                if let Some(text) = saved_text {
+                    if text.is_empty() {
+                        project.remove_label(edit_id);
+                        interaction.selected_label = None;
+                        result.label_deleted = true;
+                    } else if let Some(label) = project.get_label_mut(edit_id) {
+                        if label.text != text {
+                            label.text = text;
+                            result.label_edited = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            interaction.editing_label = None;
+        }
+    }
+
     // === INPUT HANDLING ===
     // Read raw input state once to avoid multiple borrows
     let input = ui.input(|i| i.pointer.clone());
     let space_held = ui.input(|i| i.key_down(egui::Key::Space));
 
     // When the label editor is open, only handle clicks outside the editor to close it
-    let editor_open = interaction.editing_node.is_some();
+    let editor_open = interaction.editing_node.is_some() || interaction.editing_label.is_some();
 
     // If the editor is open, check for clicks outside the editor area to close it
     if editor_open {
@@ -337,6 +534,24 @@ pub fn canvas_ui(
                             if let Some(node) = project.get_node_mut(edit_id) {
                                 node.label = edited_text;
                                 result.node_renamed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(editor_r) = label_editor_rect {
+            if let Some(click_pos) = input.hover_pos() {
+                if input.primary_clicked() && !editor_r.contains(click_pos) {
+                    if let Some((edit_id, edited_text)) = interaction.editing_label.take() {
+                        if edited_text.is_empty() {
+                            project.remove_label(edit_id);
+                            interaction.selected_label = None;
+                            result.label_deleted = true;
+                        } else if let Some(label) = project.get_label_mut(edit_id) {
+                            if label.text != edited_text {
+                                label.text = edited_text;
+                                result.label_edited = true;
                             }
                         }
                     }
@@ -533,20 +748,30 @@ pub fn canvas_ui(
 
     // Handle palette drag placement
     if palette_drag_ended {
-        if let Some(node_type) = palette_drag_type {
-            if let Some(pointer_pos) = ui.input(|i| i.pointer.hover_pos()) {
-                if rect.contains(pointer_pos) {
-                    let world_pos = transform.screen_to_world(pointer_pos);
-                    let (snap_x, snap_y) = if snap_to_grid {
-                        snap_to_grid_pos(world_pos.x as f64, world_pos.y as f64)
-                    } else {
-                        (world_pos.x as f64, world_pos.y as f64)
-                    };
-                    let node = Node::new(node_type, snap_x, snap_y);
-                    let node_id = node.id;
-                    project.add_node(node);
-                    interaction.set_selected_node(Some(node_id));
-                    result.node_added = true;
+        if let Some(pointer_pos) = ui.input(|i| i.pointer.hover_pos()) {
+            if rect.contains(pointer_pos) {
+                let world_pos = transform.screen_to_world(pointer_pos);
+                let (x, y) = if snap_to_grid {
+                    snap_to_grid_pos(world_pos.x as f64, world_pos.y as f64)
+                } else {
+                    (world_pos.x as f64, world_pos.y as f64)
+                };
+                match palette_drag_item {
+                    Some(PaletteDragItem::Text) => {
+                        let label = CanvasLabel::new("Text", x, y);
+                        let label_id = label.id;
+                        project.add_label(label);
+                        interaction.set_selected_label(Some(label_id));
+                        result.label_added = true;
+                    }
+                    Some(PaletteDragItem::Device(node_type)) => {
+                        let node = Node::new(node_type, x, y);
+                        let node_id = node.id;
+                        project.add_node(node);
+                        interaction.set_selected_node(Some(node_id));
+                        result.node_added = true;
+                    }
+                    None => {}
                 }
             }
         }
@@ -569,7 +794,7 @@ pub fn canvas_ui(
                 interaction.is_panning = true;
                 interaction.pan_start = pointer_pos;
                 interaction.pan_offset_start = transform.offset;
-                interaction.dragging_node = None;
+                interaction.dragging_item = None;
             }
         }
 
@@ -623,10 +848,11 @@ pub fn canvas_ui(
                         interaction.editing_node = Some((node_id, node.label.clone()));
                         interaction.set_selected_node(Some(node_id));
                         interaction.selected_link = None;
-                        interaction.dragging_node = None;
+                        interaction.dragging_item = None;
                     }
                 } else if ctrl_held {
                     // Ctrl+click: toggle this node in the selection set
+                    interaction.selected_label = None;
                     if interaction.selected_nodes.contains(&node_id) {
                         interaction.selected_nodes.remove(&node_id);
                     } else {
@@ -639,13 +865,27 @@ pub fn canvas_ui(
                     interaction.selected_link = None;
                     // Don't start dragging yet — wait for drag delta to confirm it's not a double-click
                 }
+            } else if let Some(label_id) = CanvasInteraction::hit_test_label(
+                project,
+                transform.screen_to_world(pointer_pos),
+            ) {
+                if response.double_clicked() {
+                    if let Some(label) = project.get_label(label_id) {
+                        interaction.set_selected_label(Some(label_id));
+                        interaction.editing_label = Some((label_id, label.text.clone()));
+                        interaction.dragging_item = None;
+                    }
+                } else {
+                    interaction.set_selected_label(Some(label_id));
+                    interaction.editing_node = None;
+                }
             } else if space_held {
                 // Space+left click: start panning
                 interaction.is_panning = true;
                 interaction.pan_start = pointer_pos;
                 interaction.pan_offset_start = transform.offset;
             } else {
-                // Clicked on empty space - check for link hit first
+                // Clicked on empty space - check for links, then place an item
                 if let Some(link_id) = CanvasInteraction::hit_test_link(project, pointer_pos, transform) {
                     if link_mode {
                         // In link mode, don't select links, just deselect
@@ -653,15 +893,28 @@ pub fn canvas_ui(
                     } else {
                         interaction.selected_link = Some(link_id);
                         interaction.selected_nodes.clear();
+                        interaction.selected_label = None;
                     }
                 } else {
                     interaction.selected_nodes.clear();
                     interaction.selected_link = None;
+                    interaction.selected_label = None;
                     interaction.editing_node = None;
 
-                    // Place node from palette selection (single click placement)
-                    if let Some(node_type) = palette_selected_type {
-                        let world_pos = transform.screen_to_world(pointer_pos);
+                    let world_pos = transform.screen_to_world(pointer_pos);
+                    if text_tool_selected {
+                        let (x, y) = if snap_to_grid {
+                            snap_to_grid_pos(world_pos.x as f64, world_pos.y as f64)
+                        } else {
+                            (world_pos.x as f64, world_pos.y as f64)
+                        };
+                        let label = CanvasLabel::new("Text", x, y);
+                        let label_id = label.id;
+                        project.add_label(label);
+                        interaction.set_selected_label(Some(label_id));
+                        interaction.editing_label = Some((label_id, "Text".to_string()));
+                        result.label_added = true;
+                    } else if let Some(node_type) = palette_selected_type {
                         let (snap_x, snap_y) = if snap_to_grid {
                             snap_to_grid_pos(world_pos.x as f64, world_pos.y as f64)
                         } else {
@@ -678,7 +931,7 @@ pub fn canvas_ui(
         }
 
         // Primary button held down with drag delta - start dragging a node or panning
-        let is_palette_dragging = palette_drag_type.is_some();
+        let is_palette_dragging = palette_drag_item.is_some();
         if input.primary_down()
             && !space_held
             && !is_palette_dragging
@@ -686,23 +939,20 @@ pub fn canvas_ui(
         {
             if let Some(delta) = input.total_drag_delta() {
                 if delta.length() > 4.0 {
-                    // Drag detected: check if we're on any node (selected or not)
-                    if interaction.dragging_node.is_none() {
+                    // Drag detected: check if we're on any canvas item (selected or not)
+                    if interaction.dragging_item.is_none() {
                         let world_pos = transform.screen_to_world(pointer_pos);
                         if let Some(node_id) = CanvasInteraction::hit_test_node(project, world_pos, transform) {
                             // If clicking a node that's not in the selection, select it alone
                             if !interaction.selected_nodes.contains(&node_id) {
                                 interaction.set_selected_node(Some(node_id));
                             }
-                            // Record original positions of ALL selected nodes for multi-drag
-                            interaction.drag_offsets = interaction.selected_nodes.iter().map(|id| {
-                                if let Some(n) = project.get_node(*id) {
-                                    (*id, pos2(n.x as f32, n.y as f32))
-                                } else {
-                                    (*id, Pos2::ZERO)
-                                }
-                            }).collect();
-                            interaction.dragging_node = Some(node_id);
+                            interaction.start_drag(CanvasItem::Node(node_id), project);
+                        } else if let Some(label_id) = CanvasInteraction::hit_test_label(project, world_pos) {
+                            if interaction.selected_label != Some(label_id) {
+                                interaction.set_selected_label(Some(label_id));
+                            }
+                            interaction.start_drag(CanvasItem::Label(label_id), project);
                         } else {
                             // Dragging on empty space - start panning
                             interaction.is_panning = true;
@@ -725,35 +975,18 @@ pub fn canvas_ui(
         }
     }
 
-    // --- DRAG NODE: works even when pointer leaves canvas ---
-    // Move ALL selected nodes together, not just the one clicked
-    if let Some(_dragging_id) = interaction.dragging_node {
+    // --- DRAG CANVAS ITEM: works even when pointer leaves canvas ---
+    // Move all selected nodes together when dragging a node; labels use the same drag behavior.
+    if let Some(dragging_item) = interaction.dragging_item {
         if let Some(global_pos) = global_pointer {
             let world_pos = transform.screen_to_world(global_pos);
-            // Calculate the delta from the dragged node's original position
-            let dragged_node_id = _dragging_id;
-            let original_pos = interaction.drag_offsets.iter()
-                .find(|(id, _)| *id == dragged_node_id)
-                .map(|(_, p)| *p)
-                .unwrap_or(world_pos);
-            let delta = world_pos - original_pos;
-
-            // Move all selected nodes by the same delta
-            for (node_id, orig_pos) in &interaction.drag_offsets {
-                if let Some(node) = project.get_node_mut(*node_id) {
-                    let new_x = orig_pos.x + delta.x;
-                    let new_y = orig_pos.y + delta.y;
-                    let (x, y) = if snap_to_grid {
-                        snap_to_grid_pos(new_x as f64, new_y as f64)
-                    } else {
-                        (new_x as f64, new_y as f64)
-                    };
-                    node.x = x;
-                    node.y = y;
-                }
-            }
-            result.node_moved = true;
-            result.node_moved_in_drag = true;
+            result.item_moved_in_drag |= move_dragged_items(
+                project,
+                dragging_item,
+                &interaction.drag_offsets,
+                world_pos,
+                snap_to_grid,
+            );
         }
     }
 
@@ -768,7 +1001,7 @@ pub fn canvas_ui(
     // Clear dragging/panning if pointer button is released (even outside canvas)
     // This must come AFTER the drag block so the drag block runs one last time
     if input.primary_released() {
-        interaction.dragging_node = None;
+        interaction.dragging_item = None;
         interaction.drag_offsets.clear();
         interaction.is_panning = false;
     }
@@ -788,7 +1021,7 @@ pub fn canvas_ui(
     }
 
     // Handle keyboard - Delete selected node(s) or link
-    if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+    if !editor_open && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
         if link_mode {
             // Exit link mode on Delete
             interaction.link_source = None;
@@ -796,6 +1029,11 @@ pub fn canvas_ui(
             project.remove_link(link_id);
             interaction.selected_link = None;
             result.link_deleted = true;
+        } else if let Some(label_id) = interaction.selected_label {
+            project.remove_label(label_id);
+            interaction.selected_label = None;
+            interaction.editing_label = None;
+            result.label_deleted = true;
         } else if !interaction.selected_nodes.is_empty() {
             // Delete all selected nodes
             let ids_to_remove: Vec<Uuid> = interaction.selected_nodes.iter().copied().collect();
@@ -809,12 +1047,13 @@ pub fn canvas_ui(
     }
 
     // Handle keyboard - Escape to cancel link mode or selection
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !editor_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         if link_mode {
             interaction.link_source = None;
         } else {
             interaction.selected_nodes.clear();
             interaction.selected_link = None;
+            interaction.selected_label = None;
         }
     }
 
@@ -831,8 +1070,11 @@ pub fn canvas_ui(
     let arrow_up = ui.input(|i| i.key_down(egui::Key::ArrowUp));
     let arrow_down = ui.input(|i| i.key_down(egui::Key::ArrowDown));
 
-    if ctrl_held_kb && !interaction.selected_nodes.is_empty() {
-        // Ctrl+Arrow: nudge selected nodes
+    if !editor_open
+        && ctrl_held_kb
+        && (!interaction.selected_nodes.is_empty() || interaction.selected_label.is_some())
+    {
+        // Ctrl+Arrow: nudge selected items
         if arrow_left || arrow_right || arrow_up || arrow_down {
             let dx = if arrow_right { nudge_amount } else if arrow_left { -nudge_amount } else { 0.0 };
             let dy = if arrow_down { nudge_amount } else if arrow_up { -nudge_amount } else { 0.0 };
@@ -842,9 +1084,15 @@ pub fn canvas_ui(
                     node.y += dy;
                 }
             }
+            if let Some(label_id) = interaction.selected_label {
+                if let Some(label) = project.get_label_mut(label_id) {
+                    label.x += dx;
+                    label.y += dy;
+                }
+            }
             result.nodes_nudged = true;
         }
-    } else if !ctrl_held_kb {
+    } else if !editor_open && !ctrl_held_kb {
         // Arrow keys without Ctrl: pan the canvas
         if arrow_left || arrow_right || arrow_up || arrow_down {
             let pan_dx = if arrow_right { -pan_speed } else if arrow_left { pan_speed } else { 0.0 };
@@ -1072,7 +1320,7 @@ impl CanvasTransform {
 
     /// Zoom to fit all nodes with the given padding.
     pub fn zoom_to_fit(&mut self, project: &TopologyProject, padding: f32) {
-        if project.nodes.is_empty() {
+        if project.nodes.is_empty() && project.labels.is_empty() {
             self.reset_zoom();
             return;
         }
@@ -1088,6 +1336,14 @@ impl CanvasTransform {
             min_y = min_y.min(node.y - h / 2.0);
             max_x = max_x.max(node.x + w / 2.0);
             max_y = max_y.max(node.y + h / 2.0);
+        }
+
+        for label in &project.labels {
+            let half_width = (label.text.chars().count() as f64 * 8.5) / 2.0;
+            min_x = min_x.min(label.x - half_width);
+            min_y = min_y.min(label.y - 10.0);
+            max_x = max_x.max(label.x + half_width);
+            max_y = max_y.max(label.y + 10.0);
         }
 
         let content_w = (max_x - min_x) as f32 + padding * 2.0;
@@ -1154,5 +1410,50 @@ fn draw_grid(painter: &egui::Painter, rect: Rect, transform: &CanvasTransform, b
             }
             y += 40.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CanvasInteraction, CanvasItem, move_dragged_items};
+    use crate::model::{CanvasLabel, Node, NodeType, TopologyProject};
+    use egui::pos2;
+
+    #[test]
+    fn labels_and_devices_use_the_same_drag_anchor_behavior() {
+        let mut project = TopologyProject::new();
+        let node = Node::new(NodeType::Router, 10.0, 20.0);
+        let node_id = node.id;
+        project.add_node(node);
+        let label = CanvasLabel::new("Label", 10.0, 20.0);
+        let label_id = label.id;
+        project.add_label(label);
+        let pointer_world_pos = pos2(13.0, 27.0);
+
+        let mut interaction = CanvasInteraction::default();
+        interaction.set_selected_node(Some(node_id));
+        interaction.start_drag(CanvasItem::Node(node_id), &project);
+        assert!(move_dragged_items(
+            &mut project,
+            CanvasItem::Node(node_id),
+            &interaction.drag_offsets,
+            pointer_world_pos,
+            false,
+        ));
+
+        let node = project.get_node(node_id).unwrap();
+        assert_eq!((node.x, node.y), (13.0, 27.0));
+
+        interaction.start_drag(CanvasItem::Label(label_id), &project);
+        assert!(move_dragged_items(
+            &mut project,
+            CanvasItem::Label(label_id),
+            &interaction.drag_offsets,
+            pointer_world_pos,
+            false,
+        ));
+
+        let label = project.get_label(label_id).unwrap();
+        assert_eq!((label.x, label.y), (13.0, 27.0));
     }
 }

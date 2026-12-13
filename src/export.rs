@@ -6,6 +6,7 @@ const ICON_SIZE: f64 = 40.0;
 
 /// Label font size used in the exported SVG
 const LABEL_FONT_SIZE: f64 = 12.0;
+const CANVAS_LABEL_FONT_SIZE: f64 = 14.0;
 
 /// Options for SVG export
 #[derive(Clone, Copy)]
@@ -275,8 +276,16 @@ pub fn export_to_svg(project: &TopologyProject, options: &ExportOptions) -> Stri
         max_y = max_y.max(label_bottom);
     }
 
+    for label in &project.labels {
+        let label_half_w = (label.text.chars().count() as f64 * CANVAS_LABEL_FONT_SIZE * 0.62) / 2.0;
+        min_x = min_x.min(label.x - label_half_w);
+        max_x = max_x.max(label.x + label_half_w);
+        min_y = min_y.min(label.y - CANVAS_LABEL_FONT_SIZE / 2.0);
+        max_y = max_y.max(label.y + CANVAS_LABEL_FONT_SIZE / 2.0);
+    }
+
     // Handle empty project
-    if project.nodes.is_empty() {
+    if project.nodes.is_empty() && project.labels.is_empty() {
         return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"600\" viewBox=\"0 0 800 600\">\n</svg>\n".to_string();
     }
 
@@ -413,6 +422,18 @@ pub fn export_to_svg(project: &TopologyProject, options: &ExportOptions) -> Stri
         svg.push_str(&format!(
             "  <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"{:.0}\" fill=\"{}\">{}</text>\n",
             label_x, label_y, LABEL_FONT_SIZE, label_color, escape_xml(&node.label)
+        ));
+    }
+
+    // -------- free text labels --------
+    for label in &project.labels {
+        svg.push_str(&format!(
+            "  <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" dominant-baseline=\"middle\" font-family=\"sans-serif\" font-size=\"{:.0}\" fill=\"{}\">{}</text>\n",
+            label.x + offset_x,
+            label.y + offset_y,
+            CANVAS_LABEL_FONT_SIZE,
+            label_color,
+            escape_xml(&label.text)
         ));
     }
 
@@ -744,6 +765,18 @@ mod tests {
         // Node background should be ICON_SIZE (40x40), matching the canvas rendering
         assert!(svg.contains("width=\"40\""), "Node background should be 40px wide, got: {}", svg);
         assert!(svg.contains("height=\"40\""), "Node background should be 40px tall, got: {}", svg);
+    }
+
+    #[test]
+    fn test_export_free_text_label() {
+        let mut project = TopologyProject::new();
+        project.add_label(crate::model::CanvasLabel::new("Core & edge", 100.0, 60.0));
+
+        let svg = export_to_svg(&project, &ExportOptions::default());
+
+        assert!(svg.contains("Core &amp; edge"));
+        assert!(svg.contains("dominant-baseline=\"middle\""));
+        assert!(!svg.contains("viewBox=\"0 0 800 600\""));
     }
 
     #[test]
