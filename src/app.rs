@@ -346,6 +346,10 @@ impl TopologyApp {
 
 impl eframe::App for TopologyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.theme_mode == ThemeMode::System {
+            crate::theme::start_system_theme_monitor(ctx.clone());
+        }
+
         // Set theme based on theme mode
         let resolved_theme = self.theme_mode.resolve();
         match resolved_theme {

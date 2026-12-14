@@ -254,14 +254,15 @@ jobs:
         uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
           manifest-path: com.topology_studio.app.yml
-          bundle: "Topology Studio-${{ github.event.release.tag_name || inputs.tag_name || github.event.inputs.tag_name }}.flatpak"
+          bundle: "Topology-Studio-${{ github.event.release.tag_name || inputs.tag_name || github.event.inputs.tag_name }}.flatpak"
+          repository-url: https://flathub.org/repo/flathub.flatpakrepo
           cache-key: build-flatpak-gnome50
 
       - name: Upload Flatpak
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          files: "Topology Studio-${{ github.event.release.tag_name || inputs.tag_name || github.event.inputs.tag_name }}.flatpak"
+          files: "Topology-Studio-${{ github.event.release.tag_name || inputs.tag_name || github.event.inputs.tag_name }}.flatpak"
           name: "Topology Studio ${{ env.RELEASE_TAG }}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

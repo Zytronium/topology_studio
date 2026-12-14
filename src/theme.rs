@@ -39,6 +39,67 @@ impl ThemeMode {
     }
 }
 
+#[cfg(target_os = "linux")]
+static PORTAL_THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Watch the desktop color scheme through the XDG Settings portal on Linux.
+pub fn start_system_theme_monitor(ctx: egui::Context) {
+    #[cfg(target_os = "linux")]
+    {
+        use ashpd::desktop::settings::{ColorScheme, Settings};
+        use futures_util::StreamExt;
+        use std::sync::Once;
+
+        static STARTED: Once = Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("system-theme-monitor".to_string())
+                .spawn(move || {
+                    async_std::task::block_on(async move {
+                        let Ok(settings) = Settings::new().await else {
+                            return;
+                        };
+                        update_portal_theme(settings.color_scheme().await.ok(), &ctx);
+
+                        let Ok(mut changes) = settings
+                            .receive_setting_changed_with_args::<ColorScheme>(
+                                "org.freedesktop.appearance",
+                                "color-scheme",
+                            )
+                            .await
+                        else {
+                            return;
+                        };
+
+                        while let Some(Ok(scheme)) = changes.next().await {
+                            update_portal_theme(Some(scheme), &ctx);
+                        }
+                    });
+                });
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = ctx;
+}
+
+#[cfg(target_os = "linux")]
+fn update_portal_theme(
+    scheme: Option<ashpd::desktop::settings::ColorScheme>,
+    ctx: &egui::Context,
+) {
+    use ashpd::desktop::settings::ColorScheme;
+    use std::sync::atomic::Ordering;
+
+    let theme = match scheme {
+        Some(ColorScheme::PreferLight) => 1,
+        Some(ColorScheme::PreferDark) => 2,
+        Some(ColorScheme::NoPreference) | None => 0,
+    };
+    PORTAL_THEME.store(theme, Ordering::Relaxed);
+    ctx.request_repaint();
+}
+
 /// Detect the system theme preference.
 /// On Linux, checks GNOME/KDE settings. On Windows, reads the registry.
 /// Falls back to light mode if nothing can be detected.
@@ -57,6 +118,17 @@ fn detect_system_theme() -> AppTheme {
                     AppTheme::Light
                 };
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::Ordering;
+
+        match PORTAL_THEME.load(Ordering::Relaxed) {
+            1 => return AppTheme::Light,
+            2 => return AppTheme::Dark,
+            _ => {}
         }
     }
 
@@ -238,6 +310,21 @@ mod tests {
     #[test]
     fn test_theme_mode_resolve_dark() {
         assert_eq!(ThemeMode::Dark.resolve(), AppTheme::Dark);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_portal_scheme_updates_theme() {
+        use ashpd::desktop::settings::ColorScheme;
+
+        let ctx = egui::Context::default();
+        update_portal_theme(Some(ColorScheme::PreferDark), &ctx);
+        assert_eq!(ThemeMode::System.resolve(), AppTheme::Dark);
+
+        update_portal_theme(Some(ColorScheme::PreferLight), &ctx);
+        assert_eq!(ThemeMode::System.resolve(), AppTheme::Light);
+
+        update_portal_theme(Some(ColorScheme::NoPreference), &ctx);
     }
 
     #[test]
