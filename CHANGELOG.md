@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/Zytronium/topology_studio/compare/v1.1.0...v1.1.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* release version doesn't run on Linux - only dev build works ([e72c476](https://github.com/Zytronium/topology_studio/commit/e72c476aa6f67123360053c1aa879c2dfdcd1007))
+
 ## [1.1.0](https://github.com/Zytronium/topology_studio/compare/v1.0.1...v1.1.0) (2026-12-13)
 
 
